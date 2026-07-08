@@ -1,0 +1,55 @@
+name: Melduo Deploy
+
+on:
+  push:
+    branches:
+      - 'melduo/deploy-*'
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    name: CDK Deploy + Amplify Trigger
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::847460071934:role/MelduoOidc-cmrbd4n5
+          aws-region: us-east-1
+
+      - name: Install CDK dependencies
+        working-directory: infra
+        run: npm ci
+
+      - name: Bootstrap CDK (idempotent)
+        working-directory: infra
+        run: npx cdk bootstrap aws://847460071934/us-east-1
+
+      - name: CDK Deploy
+        working-directory: infra
+        run: npx cdk deploy --require-approval never --outputs-file cdk-outputs.json
+
+      - name: Trigger Amplify build on main branch
+        working-directory: infra
+        run: |
+          APP_ID=$(jq -r '.["melduo-app-cmrbd4n5"].AmplifyAppId' cdk-outputs.json)
+          echo "Triggering Amplify build for app $APP_ID on branch main"
+          aws amplify start-job \
+            --app-id "$APP_ID" \
+            --branch-name main \
+            --job-type RELEASE \
+            --region us-east-1
