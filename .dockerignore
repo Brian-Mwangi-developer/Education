@@ -1,0 +1,10 @@
+.git
+.github
+.next
+node_modules
+infra
+*.md
+.env*
+.DS_Store
+npm-debug.log*
+coverage

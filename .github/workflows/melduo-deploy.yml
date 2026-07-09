@@ -1,0 +1,181 @@
+name: Melduo Deploy
+
+on:
+  push:
+    branches:
+      - "melduo/deploy-*"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    name: Build & Deploy to AWS ECS Fargate
+    runs-on: ubuntu-latest
+
+    steps:
+      # -----------------------------------------------------------------------
+      # 1. Checkout
+      # -----------------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # -----------------------------------------------------------------------
+      # 2. Configure AWS credentials via OIDC
+      # -----------------------------------------------------------------------
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::847460071934:role/MelduoOidc-cmrbd4n5
+          aws-region: us-east-1
+
+      # -----------------------------------------------------------------------
+      # 3. Write secrets from bundled repo secret to SSM Parameter Store
+      #    (SecureString — values are never written to any file or log)
+      # -----------------------------------------------------------------------
+      - name: Write secrets to SSM Parameter Store
+        env:
+          ENV_BUNDLE: ${{ secrets.MELDUO_ENV_CMRBD4N5 }}
+        run: |
+          # Parse the .env-format bundle and push each key/value to SSM
+          while IFS= read -r line; do
+            # Skip blank lines and comment lines
+            [[ -z "$line" || "$line" =~ ^# ]] && continue
+            KEY="${line%%=*}"
+            VALUE="${line#*=}"
+            # Strip surrounding quotes if present
+            VALUE="${VALUE%\"}"
+            VALUE="${VALUE#\"}"
+            VALUE="${VALUE%\'}"
+            VALUE="${VALUE#\'}"
+            aws ssm put-parameter \
+              --name "/melduo-app-cmrbd4n5/${KEY}" \
+              --value "$VALUE" \
+              --type SecureString \
+              --overwrite \
+              --region us-east-1
+          done <<< "$ENV_BUNDLE"
+
+      # -----------------------------------------------------------------------
+      # 4. Set up Node.js 22 for CDK (infra uses npm)
+      # -----------------------------------------------------------------------
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: infra/package-lock.json
+
+      # -----------------------------------------------------------------------
+      # 5. CDK bootstrap + deploy (creates/updates all AWS infrastructure)
+      # -----------------------------------------------------------------------
+      - name: Install CDK dependencies
+        run: npm ci
+        working-directory: infra
+
+      - name: CDK Bootstrap
+        run: npx cdk bootstrap aws://847460071934/us-east-1
+        working-directory: infra
+
+      - name: CDK Deploy
+        run: npx cdk deploy --require-approval never --outputs-file outputs.json
+        working-directory: infra
+
+      # -----------------------------------------------------------------------
+      # 6. Log in to Amazon ECR
+      # -----------------------------------------------------------------------
+      - name: Log in to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # -----------------------------------------------------------------------
+      # 7. Build Docker image with build-time public env vars
+      #    (NEXT_PUBLIC_* must be baked at build time for Next.js)
+      # -----------------------------------------------------------------------
+      - name: Extract build-time env vars
+        id: build-env
+        env:
+          ENV_BUNDLE: ${{ secrets.MELDUO_ENV_CMRBD4N5 }}
+        run: |
+          # Extract NEXT_PUBLIC_* values for Next.js build-time injection
+          NEXT_PUBLIC_APP_URL=$(echo "$ENV_BUNDLE" | grep '^NEXT_PUBLIC_APP_URL=' | cut -d'=' -f2- | tr -d '"'"'")
+          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=$(echo "$ENV_BUNDLE" | grep '^NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=' | cut -d'=' -f2- | tr -d '"'"'")
+          echo "NEXT_PUBLIC_APP_URL=${NEXT_PUBLIC_APP_URL}" >> $GITHUB_OUTPUT
+          echo "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY}" >> $GITHUB_OUTPUT
+
+      - name: Build and push Docker image
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          REPOSITORY: melduo-app-cmrbd4n5
+          IMAGE_TAG: ${{ github.sha }}
+          NEXT_PUBLIC_APP_URL: ${{ steps.build-env.outputs.NEXT_PUBLIC_APP_URL }}
+          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ steps.build-env.outputs.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
+        run: |
+          docker build \
+            --build-arg NEXT_PUBLIC_APP_URL="${NEXT_PUBLIC_APP_URL}" \
+            --build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY="${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY}" \
+            -t $REGISTRY/$REPOSITORY:$IMAGE_TAG \
+            -t $REGISTRY/$REPOSITORY:latest \
+            .
+          docker push $REGISTRY/$REPOSITORY:$IMAGE_TAG
+          docker push $REGISTRY/$REPOSITORY:latest
+
+      # -----------------------------------------------------------------------
+      # 8. Update ECS service to use the new image
+      # -----------------------------------------------------------------------
+      - name: Update ECS service with new image
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          REPOSITORY: melduo-app-cmrbd4n5
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          # Get the current task definition
+          TASK_DEF_ARN=$(aws ecs describe-services \
+            --cluster melduo-app-cmrbd4n5 \
+            --services melduo-app-cmrbd4n5-FargateService \
+            --region us-east-1 \
+            --query "services[0].taskDefinition" \
+            --output text 2>/dev/null || true)
+
+          if [ -z "$TASK_DEF_ARN" ] || [ "$TASK_DEF_ARN" == "None" ]; then
+            echo "Service not yet found, ECS will use latest image on next start"
+            exit 0
+          fi
+
+          # Pull the task def, swap image, register new revision
+          NEW_TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition "$TASK_DEF_ARN" \
+            --region us-east-1 \
+            --query "taskDefinition" \
+            --output json | \
+            jq --arg IMAGE "$REGISTRY/$REPOSITORY:$IMAGE_TAG" \
+              '.containerDefinitions[0].image = $IMAGE |
+               del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)')
+
+          NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --region us-east-1 \
+            --cli-input-json "$NEW_TASK_DEF" \
+            --query "taskDefinition.taskDefinitionArn" \
+            --output text)
+
+          aws ecs update-service \
+            --cluster melduo-app-cmrbd4n5 \
+            --service melduo-app-cmrbd4n5-FargateService \
+            --task-definition "$NEW_TASK_DEF_ARN" \
+            --region us-east-1
+
+          echo "ECS service updated to task definition: $NEW_TASK_DEF_ARN"
+
+      # -----------------------------------------------------------------------
+      # 9. Print the app URL from CDK outputs
+      # -----------------------------------------------------------------------
+      - name: Print App URL
+        run: |
+          APP_URL=$(cat infra/outputs.json | jq -r '.["melduo-app-cmrbd4n5"].AppUrl // empty')
+          if [ -n "$APP_URL" ]; then
+            echo "✅ App deployed at: $APP_URL"
+          else
+            echo "Deployment complete. Check AWS console for the ALB URL."
+          fi
